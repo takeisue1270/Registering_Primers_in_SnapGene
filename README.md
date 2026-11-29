@@ -14,7 +14,7 @@ primers that are already registered are detected and skipped automatically
 - For each oligo sequence listed in the `Oligo` sheet of the workbook, searches for a **full, exact match** on either strand, including binding sites that wrap past the origin of a circular plasmid
 - Only on a match, writes a `<Primer>` entry into the `.dna` file in the same format SnapGene itself uses when you add a primer through the GUI
 - The primer is named `Name (ID)`, rebuilt from those two columns — the same string the sheet's `Concat.` column shows, so the name matches the sheet whether or not that column is filled in
-- Skips an oligo in a given file if a primer containing that same oligo ID (e.g. `O01-01`) is already registered there
+- Skips an oligo in a given file if a primer carrying that same oligo ID in parentheses (e.g. `(O01-01)`) is already registered there
 - Defaults to a **dry run** that writes nothing and only produces a report; pass `--apply` to actually write
 - Automatically backs up each file before writing, and re-reads what actually landed on disk afterwards to independently re-verify position and sequence (see "Safety design" below)
 
@@ -38,10 +38,11 @@ because the tool addresses one column positionally and the others by name:
 
 Anything else in the sheet is ignored, and the `Name` and `Sequence` columns may
 sit in any order at any position. A row is skipped silently when its ID, name or
-sequence is empty, or when the sequence contains anything other than A, C, G or
-T — degenerate bases and modifications included. The run stops with an error if
-the sheet named by `--sheet` does not exist, or if it has no `Name` or
-`Sequence` header.
+sequence is empty. A row whose sequence contains anything other than A, C, G or
+T — `N` and other degenerate bases, modifications — is skipped too, but the run
+prints how many rows were skipped and which (ID and row number), because such a
+sequence cannot be matched exactly. The run stops with an error if the sheet
+named by `--sheet` does not exist, or if it has no `Name` or `Sequence` header.
 
 ## Usage
 
@@ -67,6 +68,11 @@ python register_primers.py --apply    # actually register
 Whenever you add new oligos, just re-run the second line above. Anything
 already registered is skipped automatically; only the new ones get added.
 
+If a `.dna` file cannot be written — it is open in SnapGene, or a sync client
+such as OneDrive has it locked — that file is reported as `[FAILED]` and left
+unchanged. Close it and re-run the same `--apply` command: files that already
+succeeded are skipped, so only the failed ones are retried.
+
 To register into one or two specific `.dna` files instead of scanning a whole
 folder (for example, reference plasmids that live outside `--plasmid-dir`),
 pass `--file` once per file and skip `--plasmid-dir` entirely:
@@ -75,16 +81,26 @@ pass `--file` once per file and skip `--plasmid-dir` entirely:
 python register_primers.py --file "path\to\LocusA.dna" --file "path\to\LocusB.dna" --apply
 ```
 
+### Files that are not scanned
+
+Scanning `--plasmid-dir` skips anything that is a copy of a plasmid rather than
+a plasmid: every file inside a folder named `Backup` or `Backups` (any case),
+every file named `*.bak_*.dna`, and the tool's own `_primer_registration_backups`
+folders. Writing primers into a stale copy is never what you want, and the run
+prints how many files it left out. Only folders *below* `--plasmid-dir` count,
+so a `Backup` folder above it does no harm. To register into one of the skipped
+files anyway, name it with `--file`; `--file` applies no exclusions.
+
 ### Main options
 
 | Option | Description | Default |
 | --- | --- | --- |
 | `--excel` | Nucleotide List workbook (reads the `Oligo` sheet) | `./InSilico/Nucleotide.List.xlsx` |
 | `--sheet` | Sheet name | `Oligo` |
-| `--plasmid-dir` | Folder of `.dna` files, searched recursively | `./InSilico/Vector/PlasmidList` |
+| `--plasmid-dir` | Folder of `.dna` files, searched recursively; `Backup`/`Backups` folders and `*.bak_*.dna` files are skipped | `./InSilico/Vector/PlasmidList` |
 | `--file` | Register into this specific `.dna` file instead of scanning `--plasmid-dir`. Repeatable. | (none) |
 | `--apply` | Actually write changes (omit for a dry run) | off |
-| `--backup-dir` | Where to back up files before writing | a sibling of `<plasmid-dir>` (or of the first `--file`'s folder) named `_primer_registration_backups/<timestamp>` |
+| `--backup-dir` | Where to back up files before writing. Each backup keeps its path relative to the scanned folder. | a sibling of `<plasmid-dir>` (or of the first `--file`'s folder) named `_primer_registration_backups/<timestamp>` |
 | `--report` | CSV report path | `./primer_registration_report_<timestamp>.csv` |
 
 ## Safety design
@@ -93,11 +109,11 @@ Because this tool writes directly into `.dna` files that may be in active use
 in the lab, it follows these rules:
 
 1. **Dry run by default**: nothing is changed unless `--apply` is given.
-2. **Automatic backup**: before writing, the pre-write bytes of each modified file are copied as-is to `--backup-dir`.
+2. **Automatic backup**: before writing, the pre-write bytes of each modified file are copied as-is to `--backup-dir`, under the file's path relative to the scanned folder, so two files with the same name in different subfolders never share a backup. An existing backup is never overwritten: if one is already there, the file is not written.
 3. **Atomic write**: writes go to a temp file first, then `os.replace()` swaps it in, so a crash mid-write can never corrupt the original.
 4. **Double position verification**, the part that matters most:
    - Before writing: the bases at the computed binding-site location (0-based, against the plasmid sequence) are re-extracted and checked against the oligo sequence being registered (or its reverse complement, if it binds the opposite strand). The write only proceeds if they match exactly; otherwise an exception aborts that entry.
-   - After writing: the file is re-read from disk, and the newly added primer's name, sequence, and binding-site position are independently re-verified against what is actually on disk. Any mismatch triggers an immediate restore from the just-made backup.
+   - After writing: the file is re-read from disk, and the newly added primer's name and sequence are compared with what is on disk. Its binding-site locations and strands are parsed back out of the written XML and compared with the planned ones, and the bases at those locations are checked against the plasmid sequence again. Any mismatch triggers an immediate restore from the just-made backup and is reported as `[FAILED]`.
    - This design mechanically guarantees that a computed base position always matches the actual base at that position in the real plasmid sequence.
 5. **CSV report**: every run writes out which oligo was registered in which file at which position, and which were already registered and skipped, so results stay auditable over time.
 
@@ -136,6 +152,8 @@ All tests use only synthetic data built in the test code; no experimental data i
 - If the same oligo matches multiple locations within the same plasmid, all sites found are registered as multiple `BindingSite` entries under a single `<Primer>` element.
 - The displayed Tm (melting temperature) is a simple approximation (Wallace rule / GC% formula) and does not exactly match SnapGene's internal calculation; it is never used in any matching/verification logic.
 - The `Oligo` sheet in the workbook is only ever read, never modified.
+- An existing primer is recognised by its oligo ID alone, written in parentheses after the name, as in `Example_Del.F (O01-01)`. If you change an oligo's sequence in the sheet after registering it, the run reports it as already registered and the primer keeps its old sequence.
+- To re-register such an oligo, first remove its old `<Primer>` element from the `Primers` block of each affected file (taking a backup and checking that every other block is byte-identical afterwards), then run the tool again. The same ID may be stale in other files too; check each one.
 
 ## The format is not a documented one
 

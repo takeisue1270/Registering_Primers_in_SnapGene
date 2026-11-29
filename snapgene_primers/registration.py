@@ -48,7 +48,7 @@ def _load_sequence_and_existing(
     blocks = dna_format.parse_blocks(data)
     seq_block = dna_format.find_block(blocks, dna_format.SEQUENCE_BLOCK_TYPE)
     if seq_block is None:
-        raise VerificationError("DNA配列ブロック(type 0)が見つかりません")
+        raise VerificationError("DNA sequence block (type 0) not found")
     seq_info = dna_format.read_sequence_block(seq_block)
 
     primers_block = dna_format.find_block(blocks, dna_format.PRIMERS_BLOCK_TYPE)
@@ -104,18 +104,37 @@ def _verify_matches(
         )
         if bases.lower() != expected.lower():
             raise VerificationError(
-                f"位置検証エラー: {oligo.concat_name} の {match.location} "
-                f"(boundStrand={match.bound_strand}) を再抽出した配列 '{bases}' が "
-                f"期待値 '{expected}' と一致しません。登録を中止します。"
+                f"Position verification error: the bases re-extracted at "
+                f"{match.location} (boundStrand={match.bound_strand}) for "
+                f"{oligo.concat_name} are '{bases}', not the expected '{expected}'. "
+                "Registration aborted."
             )
 
 
-def apply_file(result: FileResult, *, backup_dir: str) -> None:
+def _backup_relative_path(dna_path: str, source_root: str | None) -> str:
+    """Where, below the backup directory, the pre-write copy of ``dna_path``
+    goes. Keeping the path relative to ``source_root`` means two files with
+    the same name in different subfolders get different backups."""
+    if source_root is not None:
+        try:
+            return os.path.relpath(os.path.abspath(dna_path), os.path.abspath(source_root))
+        except ValueError:  # different drives: no relative path exists
+            pass
+    return os.path.basename(dna_path)
+
+
+def apply_file(
+    result: FileResult, *, backup_dir: str, source_root: str | None = None
+) -> None:
     """Write ``result.to_register`` into the .dna file on disk.
 
     Safety sequence: re-read + re-verify from disk -> back up the original
-    -> atomic write -> re-read the file that actually landed on disk and
-    verify it *again*, restoring the backup if anything is wrong.
+    (never over an existing backup) -> atomic write -> re-read the file that
+    actually landed on disk and verify it *again*, restoring the backup if
+    anything is wrong.
+
+    ``source_root`` is the folder that was scanned; the backup keeps the file's
+    path relative to it.
     """
     if not result.to_register:
         return
@@ -129,8 +148,8 @@ def apply_file(result: FileResult, *, backup_dir: str) -> None:
         )
         if not entry.matches:
             raise VerificationError(
-                f"{entry.oligo.concat_name}: 書込み直前の再検索でマッチが消失しました "
-                "(ファイルが計画時から変更された可能性があります)"
+                f"{entry.oligo.concat_name}: the match disappeared when the file was "
+                "searched again just before writing (the file may have changed since planning)"
             )
         _verify_matches(seq_info.sequence, entry.oligo, entry.matches)
 
@@ -178,8 +197,15 @@ def apply_file(result: FileResult, *, backup_dir: str) -> None:
 
     new_data = dna_format.serialize_blocks(blocks)
 
-    os.makedirs(backup_dir, exist_ok=True)
-    backup_path = os.path.join(backup_dir, os.path.basename(result.dna_path))
+    backup_path = os.path.join(
+        backup_dir, _backup_relative_path(result.dna_path, source_root)
+    )
+    if os.path.exists(backup_path):
+        raise FileExistsError(
+            f"A backup already exists at '{backup_path}'; refusing to overwrite it. "
+            "Nothing was written."
+        )
+    os.makedirs(os.path.dirname(backup_path), exist_ok=True)
     shutil.copy2(result.dna_path, backup_path)
     result.backup_path = backup_path
 
@@ -205,7 +231,9 @@ def apply_file(result: FileResult, *, backup_dir: str) -> None:
 def _verify_written_file(result: FileResult) -> None:
     """Independently re-read the bytes that actually landed on disk (not
     anything held in memory) and confirm every newly written primer's name,
-    sequence, and binding-site position round-trip correctly."""
+    sequence, and binding-site positions round-trip correctly. The positions
+    compared are the ones parsed back out of the written XML, not the ones
+    held in memory."""
     data = open(result.dna_path, "rb").read()
     seq_info, existing, _blocks = _load_sequence_and_existing(data)
     by_name = {p.name: p for p in existing}
@@ -214,11 +242,21 @@ def _verify_written_file(result: FileResult) -> None:
         primer = by_name.get(entry.oligo.concat_name)
         if primer is None:
             raise VerificationError(
-                f"書込み後の検証失敗: '{entry.oligo.concat_name}' が読み戻せません"
+                f"Post-write verification failed: '{entry.oligo.concat_name}' "
+                "could not be read back"
             )
         if primer.sequence != entry.oligo.sequence:
             raise VerificationError(
-                f"書込み後の検証失敗: '{entry.oligo.concat_name}' の配列が一致しません "
-                f"(書込み後='{primer.sequence}' / 期待='{entry.oligo.sequence}')"
+                f"Post-write verification failed: the sequence of "
+                f"'{entry.oligo.concat_name}' differs "
+                f"(on disk='{primer.sequence}' / expected='{entry.oligo.sequence}')"
+            )
+        written = sorted(primer.binding_sites)
+        planned = sorted((m.location, m.bound_strand) for m in entry.matches)
+        if written != planned:
+            raise VerificationError(
+                f"Post-write verification failed: the binding sites of "
+                f"'{entry.oligo.concat_name}' differ "
+                f"(on disk={written} / planned={planned})"
             )
         _verify_matches(seq_info.sequence, entry.oligo, entry.matches)

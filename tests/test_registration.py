@@ -1,7 +1,9 @@
-from snapgene_primers import dna_format
+import pytest
+
+from snapgene_primers import dna_format, primers_xml
 from snapgene_primers.oligo_source import OligoRecord
 from snapgene_primers.primers_xml import parse_existing_primers
-from snapgene_primers.registration import apply_file, plan_file
+from snapgene_primers.registration import VerificationError, apply_file, plan_file
 
 from tests.helpers import build_dna_bytes
 
@@ -113,6 +115,59 @@ def test_apply_backs_up_original_file_before_writing(tmp_path):
     assert backup_file.exists()
     assert backup_file.read_bytes() == original_bytes
     assert dna_path.read_bytes() != original_bytes
+
+
+def test_backup_keeps_path_relative_to_source_root_and_never_overwrites(tmp_path):
+    root = tmp_path / "PlasmidList"
+    (root / "a").mkdir(parents=True)
+    (root / "b").mkdir()
+    original = build_dna_bytes(PLASMID_SEQ, circular=False, primers_xml_text=None)
+    for sub in ("a", "b"):
+        (root / sub / "same.dna").write_bytes(original)
+    oligo = OligoRecord(oligo_id="O01-01", name="Fwd", sequence="ACGTACGTAC", row=2)
+    backup_dir = tmp_path / "backup"
+
+    for sub in ("a", "b"):
+        result = plan_file(str(root / sub / "same.dna"), [oligo])
+        apply_file(result, backup_dir=str(backup_dir), source_root=str(root))
+
+    assert (backup_dir / "a" / "same.dna").read_bytes() == original
+    assert (backup_dir / "b" / "same.dna").read_bytes() == original
+
+    # A second write into the same backup location must refuse, not overwrite.
+    (root / "a" / "same.dna").write_bytes(original)
+    again = plan_file(str(root / "a" / "same.dna"), [oligo])
+    with pytest.raises(FileExistsError):
+        apply_file(again, backup_dir=str(backup_dir), source_root=str(root))
+    assert (root / "a" / "same.dna").read_bytes() == original  # nothing was written
+
+
+def test_post_write_verification_compares_binding_sites_read_back_from_disk(tmp_path, monkeypatch):
+    dna_path = tmp_path / "plasmid.dna"
+    original = build_dna_bytes(PLASMID_SEQ, circular=False, primers_xml_text=None)
+    dna_path.write_bytes(original)
+    oligo = OligoRecord(oligo_id="O01-01", name="Fwd", sequence="ACGTACGTAC", row=2)
+    result = plan_file(str(dna_path), [oligo])
+
+    # Simulate a writer that records the wrong position: the file on disk then
+    # disagrees with the plan even though name and sequence are right.
+    real_render = primers_xml.render_primer_element
+
+    def shifted(**kwargs):
+        sites = [
+            primers_xml.BindingSiteSpec("5-14", s.bound_strand, s.annealed_bases, s.melting_temperature)
+            for s in kwargs["binding_sites"]
+        ]
+        return real_render(**{**kwargs, "binding_sites": sites})
+
+    monkeypatch.setattr(primers_xml, "render_primer_element", shifted)
+
+    with pytest.raises(VerificationError, match="binding sites"):
+        apply_file(result, backup_dir=str(tmp_path / "backup"))
+
+    # The file was restored from the backup.
+    assert dna_path.read_bytes() == original
+    assert result.applied is False
 
 
 def test_existing_primer_with_same_oligo_id_is_detected_as_duplicate(tmp_path):

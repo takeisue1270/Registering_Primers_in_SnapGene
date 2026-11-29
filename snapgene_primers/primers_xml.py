@@ -11,7 +11,7 @@ elements immediately before the closing ``</Primers>`` tag.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from xml.sax.saxutils import quoteattr
 import xml.etree.ElementTree as ET
 
@@ -31,6 +31,9 @@ class ExistingPrimer:
     recent_id: int
     name: str
     sequence: str
+    # (location, boundStrand) of each full binding site. The "simplified"
+    # duplicates SnapGene keeps beside them are not listed.
+    binding_sites: list[tuple[str, int]] = field(default_factory=list)
 
 
 class PrimersBlockError(ValueError):
@@ -46,11 +49,17 @@ def parse_existing_primers(xml_text: str) -> tuple[int, list[ExistingPrimer]]:
     primers = []
     for el in root.findall("Primer"):
         recent_id = int(el.get("recentID", "0"))
+        sites = [
+            (bs.get("location", ""), int(bs.get("boundStrand", "0")))
+            for bs in el.findall("BindingSite")
+            if bs.get("simplified") != "1"
+        ]
         primers.append(
             ExistingPrimer(
                 recent_id=recent_id,
                 name=el.get("name", ""),
                 sequence=el.get("sequence", ""),
+                binding_sites=sites,
             )
         )
     return next_valid_id, primers
